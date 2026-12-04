@@ -1,0 +1,794 @@
+// NERGY demo schema. Rules in CLAUDE.md apply:
+// - the database is the source of truth; AI output is stored as suggestions only
+// - grading lives only in GradingScheme / GradeBand / AssessmentComponent
+// - scores are Decimal(5,2); totals, grades and positions are computed, not stored
+// Single school for the demo, but top-level rows carry schoolId so multi-tenancy
+// can be added later without reshaping tables.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+enum RoleKey {
+  SUPER_ADMIN
+  SCHOOL_ADMIN
+  PRINCIPAL
+  HOD
+  CLASS_TEACHER
+  SUBJECT_TEACHER
+  STUDENT
+  PARENT
+}
+
+enum Gender {
+  MALE
+  FEMALE
+}
+
+enum TermName {
+  FIRST
+  SECOND
+  THIRD
+}
+
+enum AssignmentKind {
+  SUBJECT_TEACHER // teaches subjectId in classArmId
+  CLASS_TEACHER // form teacher of classArmId; subjectId is null
+}
+
+enum SheetStatus {
+  DRAFT
+  SUBMITTED
+  REVIEWED
+  APPROVED
+  PUBLISHED
+  LOCKED
+}
+
+enum CommentKind {
+  SUBJECT_TEACHER // per student × subject × term
+  CLASS_TEACHER // per student × term (report card)
+  PRINCIPAL // per student × term (report card)
+}
+
+enum CommentSource {
+  MANUAL
+  AI_ACCEPTED
+  AI_EDITED
+}
+
+enum TraitDomain {
+  AFFECTIVE
+  PSYCHOMOTOR
+}
+
+enum TraitRatingValue {
+  A
+  B
+  C
+  D
+  E
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LATE
+  EXCUSED
+}
+
+enum CorrectionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum AiKind {
+  TEACHER_COMMENT
+  PERFORMANCE_SUMMARY
+  ANOMALY_EXPLANATION
+  RISK_SUMMARY
+  ASK_NERGY
+}
+
+enum AiReviewStatus {
+  SUGGESTED
+  ACCEPTED
+  EDITED
+  REJECTED
+  SUPERSEDED
+  ANSWERED
+}
+
+enum FlagKind {
+  ANOMALY
+  AT_RISK
+}
+
+enum FlagSeverity {
+  INFO
+  WARNING
+  HIGH
+}
+
+enum FlagStatus {
+  OPEN
+  ACKNOWLEDGED
+  DISMISSED
+  RESOLVED
+}
+
+// ─── School & settings ───────────────────────────────────────────────────────
+
+model School {
+  id                  String   @id @default(cuid())
+  name                String
+  shortName           String
+  motto               String?
+  address             String?
+  logoUrl             String?
+  hidePositions       Boolean  @default(false) // §6: positions only where policy wants them
+  passMark            Decimal  @default(40) @db.Decimal(5, 2) // pass-rate analytics
+  promotionMinAverage Decimal  @default(45) @db.Decimal(5, 2) // session average needed for promotion
+  // Per-feature AI switches (settings page). Rule-based flags and risk are always on.
+  aiCommentsEnabled   Boolean  @default(true)
+  aiSummaryEnabled    Boolean  @default(true)
+  askNergyEnabled     Boolean  @default(true)
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  users          User[]
+  sessions       AcademicSession[]
+  classes        Class[]
+  departments    Department[]
+  subjects       Subject[]
+  gradingSchemes GradingScheme[]
+  students       Student[]
+  teachers       Teacher[]
+  guardians      Guardian[]
+  auditLogs      AuditLog[]
+  traits         Trait[]
+}
+
+// ─── Identity & access ───────────────────────────────────────────────────────
+
+model Role {
+  id          String     @id @default(cuid())
+  key         RoleKey    @unique
+  name        String
+  description String?
+  users       UserRole[]
+}
+
+// Auth.js credentials + JWT sessions, so no Account/Session tables.
+model User {
+  id           String    @id @default(cuid())
+  schoolId     String
+  email        String    @unique
+  passwordHash String
+  name         String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  school   School     @relation(fields: [schoolId], references: [id])
+  roles    UserRole[]
+  teacher  Teacher?
+  student  Student?
+  guardian Guardian?
+
+  scoresEntered        Score[]             @relation("ScoreEnteredBy")
+  statusChanges        StatusHistory[]
+  commentsAuthored     Comment[]
+  attendanceTaken      Attendance[]
+  auditLogs            AuditLog[]
+  notifications        Notification[]
+  aiRequested          AiOutput[]          @relation("AiRequestedBy")
+  aiReviewed           AiOutput[]          @relation("AiReviewedBy")
+  flagsReviewed        Flag[]
+  correctionsRequested CorrectionRequest[] @relation("CorrectionRequestedBy")
+  correctionsDecided   CorrectionRequest[] @relation("CorrectionDecidedBy")
+  reportCardsIssued    ReportCardIssue[]
+  traitRatings         TraitRating[]
+
+  @@index([schoolId])
+}
+
+model UserRole {
+  userId String
+  roleId String
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role Role @relation(fields: [roleId], references: [id])
+
+  @@id([userId, roleId])
+}
+
+// ─── People ──────────────────────────────────────────────────────────────────
+
+model Student {
+  id          String    @id @default(cuid())
+  schoolId    String
+  userId      String?   @unique
+  admissionNo String // GMC/2024/0123
+  firstName   String
+  middleName  String?
+  lastName    String
+  gender      Gender
+  dateOfBirth DateTime? @db.Date
+  house       String?
+  photoUrl    String?
+  admittedOn  DateTime? @db.Date
+  isActive    Boolean   @default(true)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  school       School              @relation(fields: [schoolId], references: [id])
+  user         User?               @relation(fields: [userId], references: [id])
+  enrollments  Enrollment[]
+  guardians    StudentGuardian[]
+  scores       Score[]
+  comments     Comment[]
+  attendance   Attendance[]
+  aiOutputs    AiOutput[]
+  flags        Flag[]
+  corrections  CorrectionRequest[]
+  reportCards  ReportCardIssue[]
+  traitRatings TraitRating[]
+
+  @@unique([schoolId, admissionNo])
+  @@index([schoolId, lastName])
+}
+
+model Guardian {
+  id        String   @id @default(cuid())
+  schoolId  String
+  userId    String?  @unique
+  title     String? // Mr, Mrs, Dr, Alhaji, ...
+  name      String
+  phone     String?
+  email     String?
+  address   String?
+  createdAt DateTime @default(now())
+
+  school   School            @relation(fields: [schoolId], references: [id])
+  user     User?             @relation(fields: [userId], references: [id])
+  students StudentGuardian[]
+}
+
+model StudentGuardian {
+  studentId    String
+  guardianId   String
+  relationship String // Mother, Father, Guardian, ...
+  isPrimary    Boolean @default(false)
+
+  student  Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  guardian Guardian @relation(fields: [guardianId], references: [id], onDelete: Cascade)
+
+  @@id([studentId, guardianId])
+  @@index([guardianId])
+}
+
+model Teacher {
+  id        String   @id @default(cuid())
+  schoolId  String
+  userId    String   @unique
+  staffNo   String
+  title     String? // Mr, Mrs, Dr, ...
+  phone     String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+
+  school          School              @relation(fields: [schoolId], references: [id])
+  user            User                @relation(fields: [userId], references: [id])
+  assignments     TeacherAssignment[]
+  departmentsHead Department[]
+
+  @@unique([schoolId, staffNo])
+}
+
+// ─── Academic structure (§4) ─────────────────────────────────────────────────
+
+// Named AcademicSession to avoid confusion with auth sessions.
+model AcademicSession {
+  id        String   @id @default(cuid())
+  schoolId  String
+  name      String // "2025/2026"
+  startsOn  DateTime @db.Date
+  endsOn    DateTime @db.Date
+  isCurrent Boolean  @default(false)
+
+  school      School              @relation(fields: [schoolId], references: [id])
+  terms       Term[]
+  enrollments Enrollment[]
+  assignments TeacherAssignment[]
+
+  @@unique([schoolId, name])
+}
+
+model Term {
+  id              String    @id @default(cuid())
+  sessionId       String
+  name            TermName
+  startsOn        DateTime  @db.Date
+  endsOn          DateTime  @db.Date
+  resultDeadline  DateTime? @db.Date
+  nextTermBegins  DateTime? @db.Date
+  nextTermEnds    DateTime? @db.Date
+  isCurrent       Boolean   @default(false)
+  closedAt        DateTime? // set when the admin closes the term (all published sheets LOCKED)
+  gradingSchemeId String // read-only once any sheet in this term is PUBLISHED
+
+  session       AcademicSession   @relation(fields: [sessionId], references: [id])
+  gradingScheme GradingScheme     @relation(fields: [gradingSchemeId], references: [id])
+  resultSheets  ResultSheet[]
+  comments      Comment[]
+  attendance    Attendance[]
+  aiOutputs     AiOutput[]
+  flags         Flag[]
+  reportCards   ReportCardIssue[]
+  traitRatings  TraitRating[]
+
+  @@unique([sessionId, name])
+}
+
+model Class {
+  id       String @id @default(cuid())
+  schoolId String
+  name     String // JSS1 … SS3
+  level    Int // 1–6, for ordering and promotion
+  section  String // Junior | Senior
+
+  school School     @relation(fields: [schoolId], references: [id])
+  arms   ClassArm[]
+
+  @@unique([schoolId, name])
+}
+
+model ClassArm {
+  id      String  @id @default(cuid())
+  classId String
+  name    String // "A" → displayed "SS2A"
+  stream  String? // Science, Arts/Commercial (senior arms)
+
+  class        Class               @relation(fields: [classId], references: [id])
+  enrollments  Enrollment[]
+  assignments  TeacherAssignment[]
+  resultSheets ResultSheet[]
+
+  @@unique([classId, name])
+}
+
+// Which arm a student is in for a session: class history without rewriting the student.
+model Enrollment {
+  id         String   @id @default(cuid())
+  studentId  String
+  sessionId  String
+  classArmId String
+  promoted   Boolean? // decided at end of session
+
+  student  Student         @relation(fields: [studentId], references: [id])
+  session  AcademicSession @relation(fields: [sessionId], references: [id])
+  classArm ClassArm        @relation(fields: [classArmId], references: [id])
+
+  @@unique([studentId, sessionId])
+  @@index([classArmId, sessionId])
+}
+
+model Department {
+  id           String  @id @default(cuid())
+  schoolId     String
+  name         String
+  hodTeacherId String? // reviews submitted sheets for the department's subjects
+
+  school   School    @relation(fields: [schoolId], references: [id])
+  hod      Teacher?  @relation(fields: [hodTeacherId], references: [id])
+  subjects Subject[]
+
+  @@unique([schoolId, name])
+}
+
+model Subject {
+  id                   String  @id @default(cuid())
+  schoolId             String
+  departmentId         String
+  name                 String
+  code                 String
+  requiredForPromotion Boolean @default(false) // English and Mathematics in the seed
+  isActive             Boolean @default(true)
+
+  school       School              @relation(fields: [schoolId], references: [id])
+  department   Department          @relation(fields: [departmentId], references: [id])
+  assignments  TeacherAssignment[]
+  resultSheets ResultSheet[]
+  comments     Comment[]
+
+  @@unique([schoolId, code])
+}
+
+// The subjects an arm takes are implied by its SUBJECT_TEACHER assignments.
+// One CLASS_TEACHER per arm and session is enforced in code (subjectId is null).
+model TeacherAssignment {
+  id         String         @id @default(cuid())
+  teacherId  String
+  sessionId  String
+  classArmId String
+  subjectId  String?
+  kind       AssignmentKind
+
+  teacher  Teacher         @relation(fields: [teacherId], references: [id])
+  session  AcademicSession @relation(fields: [sessionId], references: [id])
+  classArm ClassArm        @relation(fields: [classArmId], references: [id])
+  subject  Subject?        @relation(fields: [subjectId], references: [id])
+
+  @@unique([sessionId, classArmId, subjectId, kind])
+  @@index([teacherId, sessionId])
+}
+
+// ─── Grading configuration (§5, §6) ──────────────────────────────────────────
+
+model GradingScheme {
+  id        String   @id @default(cuid())
+  schoolId  String
+  name      String
+  isDefault Boolean  @default(false)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  school     School                @relation(fields: [schoolId], references: [id])
+  components AssessmentComponent[]
+  bands      GradeBand[]
+  terms      Term[]
+
+  @@unique([schoolId, name])
+}
+
+// maxScore doubles as weight: component maxima must sum to 100 (validated in lib/grading.ts).
+model AssessmentComponent {
+  id              String  @id @default(cuid())
+  gradingSchemeId String
+  code            String // CA1, CA2, ASSIGN, EXAM
+  name            String
+  maxScore        Decimal @db.Decimal(5, 2)
+  order           Int
+
+  gradingScheme GradingScheme       @relation(fields: [gradingSchemeId], references: [id], onDelete: Cascade)
+  scores        Score[]
+  corrections   CorrectionRequest[]
+
+  @@unique([gradingSchemeId, code])
+}
+
+// A band applies from minScore up to (not including) the next band's minScore;
+// maxScore is the label shown ("60–69"). Bands must cover 0–100 with no gaps or overlaps.
+model GradeBand {
+  id              String   @id @default(cuid())
+  gradingSchemeId String
+  grade           String
+  minScore        Decimal  @db.Decimal(5, 2)
+  maxScore        Decimal  @db.Decimal(5, 2)
+  remark          String
+  gradePoint      Decimal? @db.Decimal(3, 2)
+  isPass          Boolean
+
+  gradingScheme GradingScheme @relation(fields: [gradingSchemeId], references: [id], onDelete: Cascade)
+
+  @@unique([gradingSchemeId, grade])
+}
+
+// ─── Results & workflow (§5, §13, §14) ───────────────────────────────────────
+
+// One sheet per class arm × subject × term. Sheets are never deleted: Score,
+// StatusHistory, Flag and CorrectionRequest use onDelete: Restrict.
+model ResultSheet {
+  id          String      @id @default(cuid())
+  termId      String
+  classArmId  String
+  subjectId   String
+  status      SheetStatus @default(DRAFT)
+  submittedAt DateTime?
+  publishedAt DateTime?
+  lockedAt    DateTime?
+  updatedAt   DateTime    @updatedAt
+
+  term        Term                @relation(fields: [termId], references: [id])
+  classArm    ClassArm            @relation(fields: [classArmId], references: [id])
+  subject     Subject             @relation(fields: [subjectId], references: [id])
+  scores      Score[]
+  history     StatusHistory[]
+  flags       Flag[]
+  corrections CorrectionRequest[]
+
+  @@unique([termId, classArmId, subjectId])
+  @@index([status])
+}
+
+// No row = not entered yet. isAbsent = sat out (counts as 0, surfaced in risk analysis).
+model Score {
+  id            String   @id @default(cuid())
+  resultSheetId String
+  studentId     String
+  componentId   String
+  value         Decimal? @db.Decimal(5, 2) // null only when isAbsent
+  isAbsent      Boolean  @default(false)
+  enteredById   String
+  updatedAt     DateTime @updatedAt
+
+  resultSheet ResultSheet         @relation(fields: [resultSheetId], references: [id], onDelete: Restrict)
+  student     Student             @relation(fields: [studentId], references: [id])
+  component   AssessmentComponent @relation(fields: [componentId], references: [id])
+  enteredBy   User                @relation("ScoreEnteredBy", fields: [enteredById], references: [id])
+
+  @@unique([resultSheetId, studentId, componentId])
+  @@index([studentId])
+}
+
+model StatusHistory {
+  id            String      @id @default(cuid())
+  resultSheetId String
+  fromStatus    SheetStatus
+  toStatus      SheetStatus
+  actorId       String
+  note          String?
+  createdAt     DateTime    @default(now())
+
+  resultSheet ResultSheet @relation(fields: [resultSheetId], references: [id], onDelete: Restrict)
+  actor       User        @relation(fields: [actorId], references: [id])
+
+  @@index([resultSheetId, createdAt])
+}
+
+// §14: corrections to PUBLISHED sheets. The Principal decides; LOCKED sheets accept none.
+model CorrectionRequest {
+  id            String           @id @default(cuid())
+  resultSheetId String
+  studentId     String
+  componentId   String
+  oldValue      Decimal?         @db.Decimal(5, 2)
+  oldIsAbsent   Boolean          @default(false)
+  newValue      Decimal?         @db.Decimal(5, 2)
+  newIsAbsent   Boolean          @default(false)
+  reason        String
+  status        CorrectionStatus @default(PENDING)
+  requestedById String
+  decidedById   String?
+  decidedAt     DateTime?
+  decisionNote  String?
+  createdAt     DateTime         @default(now())
+
+  resultSheet ResultSheet         @relation(fields: [resultSheetId], references: [id], onDelete: Restrict)
+  student     Student             @relation(fields: [studentId], references: [id])
+  component   AssessmentComponent @relation(fields: [componentId], references: [id])
+  requestedBy User                @relation("CorrectionRequestedBy", fields: [requestedById], references: [id])
+  decidedBy   User?               @relation("CorrectionDecidedBy", fields: [decidedById], references: [id])
+
+  @@index([status, createdAt])
+  @@index([resultSheetId])
+}
+
+// ─── Comments (§9, §12) ──────────────────────────────────────────────────────
+
+model Comment {
+  id         String        @id @default(cuid())
+  studentId  String
+  termId     String
+  subjectId  String? // only for SUBJECT_TEACHER comments
+  kind       CommentKind
+  body       String
+  source     CommentSource @default(MANUAL)
+  aiOutputId String?       @unique
+  authorId   String
+  createdAt  DateTime      @default(now())
+  updatedAt  DateTime      @updatedAt
+
+  student  Student   @relation(fields: [studentId], references: [id])
+  term     Term      @relation(fields: [termId], references: [id])
+  subject  Subject?  @relation(fields: [subjectId], references: [id])
+  author   User      @relation(fields: [authorId], references: [id])
+  aiOutput AiOutput? @relation(fields: [aiOutputId], references: [id])
+
+  @@unique([studentId, termId, kind, subjectId])
+  @@index([termId, kind])
+}
+
+// ─── Affective and psychomotor ratings (report card) ───────────────────────
+// The class teacher rates each student A–E per trait each term. Same lock as
+// class-teacher comments: editable until every sheet for the arm and term is published.
+
+model Trait {
+  id       String      @id @default(cuid())
+  schoolId String
+  domain   TraitDomain
+  name     String
+  order    Int
+
+  school  School        @relation(fields: [schoolId], references: [id])
+  ratings TraitRating[]
+
+  @@unique([schoolId, domain, name])
+}
+
+model TraitRating {
+  id        String           @id @default(cuid())
+  studentId String
+  termId    String
+  traitId   String
+  rating    TraitRatingValue
+  ratedById String
+  updatedAt DateTime         @updatedAt
+
+  student Student @relation(fields: [studentId], references: [id])
+  term    Term    @relation(fields: [termId], references: [id])
+  trait   Trait   @relation(fields: [traitId], references: [id])
+  ratedBy User    @relation(fields: [ratedById], references: [id])
+
+  @@unique([studentId, termId, traitId])
+  @@index([termId])
+}
+
+// ─── Attendance (§18) ────────────────────────────────────────────────────────
+
+model Attendance {
+  id           String           @id @default(cuid())
+  studentId    String
+  termId       String
+  date         DateTime         @db.Date
+  status       AttendanceStatus
+  recordedById String
+
+  student    Student @relation(fields: [studentId], references: [id])
+  term       Term    @relation(fields: [termId], references: [id])
+  recordedBy User    @relation(fields: [recordedById], references: [id])
+
+  @@unique([studentId, date])
+  @@index([termId, studentId])
+}
+
+// ─── Report cards (§12) ──────────────────────────────────────────────────────
+
+// One row per generated report card. The QR code points at /verify/{token};
+// scoresHash lets the verify page say "Superseded" after a correction.
+model ReportCardIssue {
+  id         String   @id @default(cuid())
+  studentId  String
+  termId     String
+  token      String   @unique
+  scoresHash String
+  average    Decimal? @db.Decimal(5, 2)
+  issuedById String
+  issuedAt   DateTime @default(now())
+
+  student  Student @relation(fields: [studentId], references: [id])
+  term     Term    @relation(fields: [termId], references: [id])
+  issuedBy User    @relation(fields: [issuedById], references: [id])
+
+  @@index([studentId, termId])
+}
+
+// ─── Governance ──────────────────────────────────────────────────────────────
+
+// Append-only: a database trigger rejects UPDATE and DELETE (see the first migration).
+// Written in the same transaction as the change it records (§15), via lib/audit.ts.
+model AuditLog {
+  id         String   @id @default(cuid())
+  schoolId   String
+  actorId    String?
+  action     String // score.update, sheet.transition, correction.approve, auth.login, ...
+  entityType String
+  entityId   String
+  studentId  String?
+  summary    String // plain sentence shown in the audit page
+  before     Json?
+  after      Json?
+  reason     String?
+  createdAt  DateTime @default(now())
+
+  school School @relation(fields: [schoolId], references: [id])
+  actor  User?  @relation(fields: [actorId], references: [id], onDelete: Restrict)
+
+  @@index([schoolId, createdAt])
+  @@index([schoolId, action, createdAt])
+  @@index([entityType, entityId])
+  @@index([studentId])
+  @@index([actorId])
+}
+
+// In-app only for the demo.
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  type      String
+  title     String
+  body      String
+  link      String?
+  readAt    DateTime?
+  createdAt DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt])
+}
+
+// ─── AI layer (§7–§10, §16, §22) ─────────────────────────────────────────────
+
+model AiOutput {
+  id            String         @id @default(cuid())
+  kind          AiKind
+  status        AiReviewStatus @default(SUGGESTED)
+  studentId     String?
+  termId        String?
+  targetType    String?
+  targetId      String?
+  model         String
+  promptVersion String
+  input         Json
+  output        Json
+  question      String?
+  latencyMs     Int?
+  inputTokens   Int?
+  outputTokens  Int?
+  requestedById String
+  reviewedById  String?
+  reviewedAt    DateTime?
+  createdAt     DateTime       @default(now())
+
+  student     Student? @relation(fields: [studentId], references: [id])
+  term        Term?    @relation(fields: [termId], references: [id])
+  requestedBy User     @relation("AiRequestedBy", fields: [requestedById], references: [id])
+  reviewedBy  User?    @relation("AiReviewedBy", fields: [reviewedById], references: [id])
+  comment     Comment?
+  flags       Flag[]
+
+  @@index([kind, createdAt])
+  @@index([studentId, termId])
+  @@index([termId, targetType, targetId])
+}
+
+model Flag {
+  id            String       @id @default(cuid())
+  kind          FlagKind
+  ruleCode      String
+  severity      FlagSeverity
+  status        FlagStatus   @default(OPEN)
+  title         String
+  evidence      Json
+  suggestion    String?
+  termId        String
+  resultSheetId String?
+  studentId     String?
+  aiOutputId    String?
+  reviewedById  String?
+  reviewNote    String?
+  reviewedAt    DateTime?
+  createdAt     DateTime     @default(now())
+
+  term        Term         @relation(fields: [termId], references: [id])
+  resultSheet ResultSheet? @relation(fields: [resultSheetId], references: [id], onDelete: Restrict)
+  student     Student?     @relation(fields: [studentId], references: [id])
+  aiOutput    AiOutput?    @relation(fields: [aiOutputId], references: [id])
+  reviewedBy  User?        @relation(fields: [reviewedById], references: [id])
+
+  @@index([termId, kind, status])
+  @@index([resultSheetId])
+  @@index([studentId])
+}
+
+// ─── Rate limiting ───────────────────────────────────────────────────────────
+
+// Fixed-window counters (lib/rate-limit.ts). Stored in the database so the limit holds
+// across serverless instances. Rows expire; old ones are cleaned up opportunistically.
+model RateLimit {
+  key       String   @id // e.g. "login:<email>:<ip>:<window>"
+  count     Int      @default(0)
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}

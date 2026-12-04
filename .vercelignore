@@ -1,0 +1,13 @@
+# Never uploaded to Vercel: secrets, local tooling output, and files that are not
+# part of the app (the root PDFs include a real student's report card).
+.env
+.env.*
+!.env.example
+/*.pdf
+scratch/
+test-results/
+playwright-report/
+e2e/
+node_modules/
+.next/
+generated/
